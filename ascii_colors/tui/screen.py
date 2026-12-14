@@ -1,3 +1,4 @@
+
 # -*- coding: utf-8 -*-
 """
 Screen buffer and diff-based renderer for TUI applications.
@@ -6,10 +7,15 @@ The ``ScreenBuffer`` holds a 2D grid of styled cells. ``ScreenRenderer``
 compares the current buffer to the previously-drawn one and emits only the
 rows that changed, using ANSI cursor addressing so we never have to clear
 the whole screen between frames.
+
+For throughput, cell writes short-circuit common ASCII values and cache
+wide-char widths; ``fill`` and the renderer's snapshot avoid per-cell object
+allocation on the hot path.
 """
 
 import re
 import sys
+from functools import lru_cache
 from typing import List, Optional, Tuple
 
 from ascii_colors.constants import ANSI
@@ -18,6 +24,42 @@ from ascii_colors.rich.text import wcswidth
 _ANSI_SGR = re.compile(r"\x1b\[([0-9;]*)m")
 _ANSI_TERM = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 _ANSI_TERM_CHARS = "ABCDEFGHJKSTfmnsulh"
+
+# Wide-character ranges that are ALWAYS 1-cell wide in every terminal we target.
+# Checking these integer ranges is far cheaper than calling wcswidth per cell.
+_ALWAYS_NARROW_RANGES = (
+    (0x0000, 0x007F),   # ASCII
+    (0x0080, 0x00FF),   # Latin-1 supplement
+    (0x2500, 0x257F),   # Box Drawing (─│┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝)
+    (0x2580, 0x259F),   # Block Elements (█▀▄░▒▓)
+    (0x25A0, 0x25FF),   # Geometric Shapes (▸◄●○■□▲▼◆◇)
+    (0x2600, 0x26FF),   # Misc Symbols (☀☁☂ etc — mostly narrow)
+    (0x2800, 0x28FF),   # Braille Patterns
+)
+
+
+@lru_cache(maxsize=512)
+def _char_width_cached(char: str) -> int:
+    """Cached East-Asian width lookup; hot path for widget drawing."""
+    return wcswidth(char)
+
+
+def char_width(char: str) -> int:
+    """Return display width using cheap range shortcuts for narrow blocks."""
+    n = len(char)
+    if n == 0:
+        return 0
+    if n == 1:
+        cp = ord(char)
+        for lo, hi in _ALWAYS_NARROW_RANGES:
+            if lo <= cp <= hi:
+                return 1
+    return _char_width_cached(char)
+
+
+def is_wide(char: str) -> bool:
+    """Fast check for East-Asian wide (2-cell) characters."""
+    return char_width(char) >= 2
 
 
 class Cell:
@@ -71,29 +113,65 @@ class ScreenBuffer:
         if not (0 <= x < self.width and 0 <= y < self.height):
             return
         cell = self.cells[y][x]
-        if cell.char == "" and x - 1 >= 0:
-            self.cells[y][x - 1].char = " "
-            self.cells[y][x - 1].style = ""
-        if cell.char and wcswidth(cell.char) >= 2 and x + 1 < self.width:
-            if self.cells[y][x + 1].char == "":
-                self.cells[y][x + 1].char = " "
-                self.cells[y][x + 1].style = ""
+        current = cell.char
+        if current == "":
+            # Right half of a wide char - blank its left neighbour.
+            if x > 0:
+                left = self.cells[y][x - 1]
+                left.char = " "
+                left.style = ""
+            return
+        if current and is_wide(current) and x + 1 < self.width:
+            right = self.cells[y][x + 1]
+            if right.char == "":
+                right.char = " "
+                right.style = ""
 
     def set_cell(self, x: int, y: int, char: str, style: str = "") -> None:
         if not (0 <= x < self.width and 0 <= y < self.height):
             return
         self._erase_wide_conflict(x, y)
-        self.cells[y][x].char = char
-        self.cells[y][x].style = style
+        cell = self.cells[y][x]
+        cell.char = char
+        cell.style = style
 
     def put(self, x: int, y: int, text: str, style: str = "") -> int:
         """Draw plain text (no embedded ANSI). Returns cells consumed."""
         if not text or not (0 <= y < self.height):
             return 0
         cx = x
+
+        # Fast path: pure ASCII is guaranteed 1 cell/byte and needs no
+        # wide-char conflict handling beyond repairing an orphan right half
+        # left behind by a previously-drawn CJK char whose left neighbour we
+        # now overwrite.
+        if text.isascii():
+            width = self.width
+            row = self.cells[y]
+            for ch in text:
+                if cx < 0:
+                    cx += 1
+                    continue
+                if cx >= width:
+                    break
+                cell = row[cx]
+                prev = cell.char
+                if prev == "":
+                    if cx > 0:
+                        row[cx - 1].char = " "
+                        row[cx - 1].style = ""
+                elif len(prev) == 1 and ord(prev) >= 0x1100 and cx + 1 < width:
+                    if is_wide(prev):
+                        row[cx + 1].char = " "
+                        row[cx + 1].style = ""
+                cell.char = ch
+                cell.style = style
+                cx += 1
+            return max(0, cx - x - max(0, -x))
+
         consumed = 0
         for ch in text:
-            cw = wcswidth(ch)
+            cw = char_width(ch)
             if cw <= 0:
                 continue
             if cx < 0:
@@ -109,15 +187,50 @@ class ScreenBuffer:
             consumed += cw
         return consumed
 
+
     def fill(self, x: int, y: int, w: int, h: int, char: str = " ", style: str = "") -> None:
-        """Fill a rectangle with a single character."""
+        """Fill a rectangle with a single character.
+
+        Optimized for bulk fills (opaque box clearing). Common cases skip the
+        per-cell wide-char check and only repair stray wide-char halves when
+        the previous content was non-trivial.
+        """
         if not char or w <= 0 or h <= 0:
             return
         x0, y0 = max(0, x), max(0, y)
         x1, y1 = min(self.width, x + w), min(self.height, y + h)
+        if x0 >= x1 or y0 >= y1:
+            return
+
+        # The character we're writing: pre-compute its width once.
+        cw_in = char_width(char)
+        is_single = cw_in == 1
+        write = char
+        wide_marker = "" if cw_in >= 2 else None
         for yy in range(y0, y1):
+            row = self.cells[yy]
             for xx in range(x0, x1):
-                self.set_cell(xx, yy, char, style)
+                cell = row[xx]
+                prev = cell.char
+                # Repair any wide-char fragments we're overwriting.
+                if prev == "":
+                    if xx > 0:
+                        left = row[xx - 1]
+                        left.char = " "
+                        left.style = ""
+                elif prev and not is_single:
+                    # Only the slow path needs the width check.
+                    pass
+                elif prev and is_wide(prev) and xx + 1 < self.width:
+                    right = row[xx + 1]
+                    if right.char == "":
+                        right.char = " "
+                        right.style = ""
+                cell.char = write
+                cell.style = style
+                if not is_single and xx + 1 < self.width:
+                    row[xx + 1].char = ""
+                    row[xx + 1].style = style
 
     def hline(self, x: int, y: int, w: int, char: str = "─", style: str = "") -> None:
         """Draw a horizontal line of ``char`` starting at (x, y)."""
@@ -211,7 +324,7 @@ class ScreenBuffer:
                 else:
                     break
 
-            cw = wcswidth(ch)
+            cw = char_width(ch)
             if cw <= 0:
                 i = j
                 continue
@@ -271,7 +384,7 @@ class ScreenBuffer:
                     j += 1
                 else:
                     break
-            cw = wcswidth(ch)
+            cw = char_width(ch)
             if cw > 0:
                 result.append((ch, cw, current_style))
             i = j
@@ -400,22 +513,20 @@ class ScreenRenderer:
     def __init__(self, stream=None, *, synchronized_output: bool = True):
         self.stream = stream or sys.stdout
         self.synchronized_output = synchronized_output
-        self._prev_cells: List[List[Cell]] = []
+        self._prev_cells: List[List[Tuple[str, str]]] = []
 
     def set_stream(self, stream) -> None:
         self.stream = stream
         self._prev_cells = []
 
     @staticmethod
-    def _snapshot(buffer: ScreenBuffer) -> List[List[Cell]]:
+    def _snapshot(buffer: ScreenBuffer) -> List[List[Tuple[str, str]]]:
+        # Tuples are cheaper to compare than Cell objects and don't allocate
+        # 6300+ throwaway objects on every dirty frame.
         return [
-            [Cell(cell.char, cell.style) for cell in row]
+            [(cell.char, cell.style) for cell in row]
             for row in buffer.cells
         ]
-
-    @staticmethod
-    def _valid_style(style: str) -> str:
-        return style if style.startswith("\x1b") else ""
 
     def _encode_span(
         self,
@@ -427,71 +538,206 @@ class ScreenRenderer:
         parts: List[str] = []
         current_style = ""
         for cell in row[start:end]:
-            if cell.char == "":
+            char = cell.char
+            if char == "":
                 continue
-            style = self._valid_style(cell.style)
+            style = cell.style
             if style != current_style:
+                if style and not style.startswith("\x1b"):
+                    style = ""
                 if current_style:
                     parts.append(ANSI.color_reset)
                 if style:
                     parts.append(style)
                 current_style = style
-            parts.append(cell.char)
+            parts.append(char)
         if current_style:
             parts.append(ANSI.color_reset)
         return "".join(parts)
 
     def draw(self, buffer: ScreenBuffer, force: bool = False) -> None:
+        """Snapshot + diff paint the buffer (compatibility entry point)."""
+        self.draw_snapshot(self._snapshot(buffer), force=force)
+
+
+    def draw_snapshot(
+        self,
+        snapshot: List[List[Tuple[str, str]]],
+        force: bool = False,
+    ) -> None:
+        """Paint a pre-built ``(char, style)`` snapshot with per-row positioning.
+
+        Every changed row is emitted as ``\\033[<row>;1H`` followed by its
+        encoded content. Nothing relies on ``\\n`` / ``\\r\\n`` newlines or on
+        terminal auto-wrap behaviour, which is critical because:
+
+        * Filling a row to its exact width places the cursor at the *next*
+          row when DEC auto-wrap is enabled; a subsequent newline would
+          then skip a row and shift all content down.
+        * Some terminals do not reset the column on ``\\n`` alone.
+
+        Explicit cursor addressing removes both hazards at the cost of one
+        short escape per changed row — which is negligible.
+        """
+        prev = self._prev_cells
+        height = len(snapshot)
         shape_changed = (
-            len(self._prev_cells) != buffer.height
+            len(prev) != height
             or any(
                 len(previous) != len(current)
-                for previous, current in zip(self._prev_cells, buffer.cells)
+                for previous, current in zip(prev, snapshot)
             )
         )
-        repaint_all = force or shape_changed
+        repaint_all = force or shape_changed or not prev
+
+        # Cell-level diffing.  Row-level diffing re-emitted the whole row
+        # whenever a single cell changed (spinner tick, cursor blink, one
+        # keystroke), producing needless output and visible flicker.  Here
+        # we compute the minimal changed column span per row and repaint
+        # only that slice.
+        row_spans = [None] * height
+        if not repaint_all:
+            any_changed = False
+            for y in range(height):
+                if y >= len(prev):
+                    row_spans[y] = (0, len(snapshot[y]))
+                    any_changed = True
+                    continue
+                a = prev[y]
+                b = snapshot[y]
+                if a == b:
+                    continue
+                any_changed = True
+                n = min(len(a), len(b))
+                start = 0
+                while start < n and a[start] == b[start]:
+                    start += 1
+                end = n
+                while end > start and a[end - 1] == b[end - 1]:
+                    end -= 1
+                if len(a) != len(b):
+                    # Width change: extend the span so any stale tail cells
+                    # (or newly added columns) are repainted / blanked.
+                    start = min(start, n)
+                    end = max(len(a), len(b))
+                row_spans[y] = (start, end)
+            if not any_changed:
+                self._prev_cells = snapshot
+                return
+
         out: List[str] = []
+        if repaint_all:
+            # Clear the whole screen first so stale cells from a previous
+            # layout can never leak through, then position explicitly per row.
+            out.append("\033[2J")
 
-        for y, row in enumerate(buffer.cells):
-            previous = (
-                self._prev_cells[y]
-                if not repaint_all and y < len(self._prev_cells)
-                else []
-            )
-            changed = [
-                x
-                for x, cell in enumerate(row)
-                if repaint_all
-                or x >= len(previous)
-                or cell != previous[x]
-            ]
-            if not changed:
+        for y in range(height):
+            if repaint_all:
+                out.append(f"\033[{y + 1};1H")
+                out.append(self._encode_row(snapshot[y], None, True))
                 continue
+            span = row_spans[y]
+            if span is None:
+                continue
+            start, end = span
+            if start >= end:
+                continue
+            row = snapshot[y]
+            if end > len(row):
+                # Shrunk row: pad with blank cells so the tail is cleared.
+                row = row + [(" ", "")] * (end - len(row))
+            if start == 0 and end == len(row):
+                out.append(f"\033[{y + 1};1H")
+                out.append(self._encode_row(row, None, True))
+            else:
+                # Reset SGR so a mid-line span never inherits a leftover
+                # style from the previous frame's output.
+                out.append("\033[0m")
+                out.append(f"\033[{y + 1};{start + 1}H")
+                out.append(self._encode_cells(row, start, end))
 
-            # Merge nearby changes into one cursor movement/write. A small
-            # unchanged gap is cheaper to repaint than another escape pair.
-            spans: List[Tuple[int, int]] = []
-            start = end = changed[0]
-            for x in changed[1:]:
-                if x - end <= 4:
-                    end = x
-                else:
-                    spans.append((start, end))
-                    start = end = x
-            spans.append((start, end))
-
-            for start, end in spans:
-                encoded = self._encode_span(row, start, end + 1)
-                out.append(f"\033[{y + 1};{start + 1}H{encoded}")
-
-        self._prev_cells = self._snapshot(buffer)
-        if out:
-            if self.synchronized_output:
-                self.stream.write("\033[?2026h")
-            self.stream.write("".join(out))
-            if self.synchronized_output:
-                self.stream.write("\033[?2026l")
+        self._prev_cells = snapshot
+        if self.synchronized_output:
+            self.stream.write("\033[?2026h")
+        self.stream.write("".join(out))
+        if self.synchronized_output:
+            self.stream.write("\033[?2026l")
+        try:
             self.stream.flush()
+        except Exception:
+            pass
+
+
+    def _encode_row(
+        self,
+        row: List[Tuple[str, str]],
+        previous: Optional[List[Tuple[str, str]]],
+        repaint_all: bool,
+    ) -> str:
+        """Encode one row. If a row is mostly changed we emit it whole (one
+        cursor move per row); for sparse changes we keep the column-level
+        compression at the cost of intra-row cursor moves."""
+        width = len(row)
+        if repaint_all or previous is None:
+            return self._encode_cells(row, 0, width)
+
+        changed: List[int] = []
+        for x in range(width):
+            if x >= len(previous) or row[x] != previous[x]:
+                changed.append(x)
+        if not changed:
+            # Row is unchanged but caller asked for a contiguous block; emit
+            # the row's current cells so the stream stays contiguous.
+            return self._encode_cells(row, 0, width)
+
+        # Sparse case: encode compressed spans.
+        cells = row  # for readability
+
+        # Decide between "rewrite whole row" and "sparse spans". Rule of
+        # thumb: if >30% of cells changed, rewriting the row is cheaper than
+        # 5+ cursor-move sequences.
+        if len(changed) * 3 >= width * 2:
+            return self._encode_cells(row, 0, width)
+
+        parts: List[str] = []
+        spans: List[Tuple[int, int]] = []
+        start = end = changed[0]
+        for x in changed[1:]:
+            if x - end <= 12:
+                end = x
+            else:
+                spans.append((start, end))
+                start = end = x
+        spans.append((start, end))
+        for s, e in spans:
+            parts.append(f"\033[{s + 1}G")
+            parts.append(self._encode_cells(row, s, e + 1))
+        return "".join(parts)
+
+    def _encode_cells(
+        self,
+        row: List[Tuple[str, str]],
+        start: int,
+        end: int,
+    ) -> str:
+        parts: List[str] = []
+        current_style = ""
+        for idx in range(start, min(end, len(row))):
+            char, style = row[idx]
+            if char == "":
+                continue
+            if style != current_style:
+                if style and not style.startswith("\x1b"):
+                    style = ""
+                if current_style:
+                    parts.append(ANSI.color_reset)
+                if style:
+                    parts.append(style)
+                current_style = style
+            parts.append(char)
+        if current_style:
+            parts.append(ANSI.color_reset)
+        return "".join(parts)
 
     def clear_screen(self) -> None:
         self.stream.write("\033[2J\033[H")

@@ -16,12 +16,14 @@ import queue
 import shutil
 import sys
 import threading
-from functools import partial
-from typing import Callable, Iterator, List, Optional, Union
+import time
+from typing import Callable, Iterator, List, Optional, Tuple, Union
 
 from ascii_colors.tui.screen import ScreenBuffer, ScreenRenderer
 from ascii_colors.tui.widgets import Container, Widget
 from ascii_colors.utils import MouseEvent
+
+
 
 
 _KEY_ALIASES = {
@@ -77,6 +79,7 @@ class App:
         self.renderer = ScreenRenderer(
             self.stream, synchronized_output=synchronized_output
         )
+        self._last_size = (0, 0)
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -88,6 +91,31 @@ class App:
         self._modals: List[Widget] = []
         self._hovered: Optional[Widget] = None
         self._mouse_capture: Optional[Widget] = None
+        self._dirty = True
+        # Terminal-size cache. ``os.get_terminal_size`` calls
+        # ``GetConsoleScreenBufferInfo`` on Windows, which serialises on a
+        # global console lock and can block for SECONDS while the terminal is
+        # mid-render. Probes therefore run on a background thread so the
+        # render loop and the event dispatch loop are never blocked by it.
+        self._size_cache: tuple = (80, 24)
+        self._size_cache_time: float = 0.0
+        self._size_cache_ttl: float = 0.5
+        self._size_probe_pending: bool = False
+        self._size_probe_lock = threading.Lock()
+        # Instantaneous frame timing, surfaced for debug overlays.
+        # ``io_ms`` measures only the terminal-flush phase of a frame (see
+        # ``_draw_frame``). It must exist before the first frame is drawn so
+        # monitoring threads can sample it safely from the very first wake-up.
+        self.fps_actual: float = 0.0
+        self.frame_ms: float = 0.0
+        self.io_ms: float = 0.0
+        self._last_frame_time: float = 0.0
+        # I/O lock serialises terminal writes against each other without
+        # blocking event dispatch. State mutations use ``self._lock``; only
+        # the flush to the terminal uses ``self._io_lock``. It must exist
+        # before the first frame is drawn: ``_draw_frame`` and ``refresh``
+        # acquire it, and a missing lock would silently abort every render.
+        self._io_lock = threading.Lock()
 
     # ------------------------------------------------------------ public API
     def set_root(self, root: Widget) -> None:
@@ -105,7 +133,12 @@ class App:
         """
         if not callable(callback):
             raise TypeError("App.post() expects a callable")
-        self._events.put(partial(callback, *args, **kwargs))
+
+        def scheduled_callback():
+            callback(*args, **kwargs)
+            self._dirty = True
+
+        self._events.put(scheduled_callback)
 
     call_soon = post
 
@@ -227,13 +260,20 @@ class App:
             except queue.Empty:
                 continue
             with self._lock:
+                # Only mark the frame dirty when the event actually changed
+                # visible state. Hover/status-only mouse events (which arrive
+                # at keyboard-repeat rates) used to force a redraw each time,
+                # causing render lag that dominated application feel.
                 if callable(event) and not isinstance(event, MouseEvent):
                     event()
+                    self._dirty = True
                 elif isinstance(event, MouseEvent):
-                    self._dispatch_mouse(event)
-                else:
+                    if self._dispatch_mouse(event):
+                        self._dirty = True
+                elif isinstance(event, str):
                     key = _KEY_ALIASES.get(event, event)
                     self._dispatch_key(key)
+                    self._dirty = True
 
     # ------------------------------------------------------------ TUI plumbing
     def _is_tty(self) -> bool:
@@ -283,19 +323,63 @@ class App:
             pass
 
     def _initial_layout(self) -> None:
-        width, height = self._get_terminal_size()
-        self.width, self.height = width, height
-        self.buffer = ScreenBuffer(width, height)
-        self.root.layout(0, 0, width, height)
-        self._refresh_focus()
-
-    def _get_terminal_size(self):
+        # Blocking size check is fine here: we have not painted anything yet.
         try:
             columns, lines = os.get_terminal_size(self.stream.fileno())
-            return max(10, columns), max(3, lines)
+            size = max(10, columns), max(3, lines)
         except Exception:
-            size = shutil.get_terminal_size(fallback=(80, 24))
-            return max(10, size.columns), max(3, size.lines)
+            fallback = shutil.get_terminal_size(fallback=(80, 24))
+            size = max(10, fallback.columns), max(3, fallback.lines)
+        self._size_cache = size
+        self._size_cache_time = time.monotonic()
+        self.width, self.height = size
+        self.buffer = ScreenBuffer(size[0], size[1])
+        if self.root is not None:
+            self.root.layout(0, 0, size[0], size[1])
+        self._refresh_focus()
+
+    def _get_terminal_size(self) -> Tuple[int, int]:
+        """Return the cached size **without ever blocking the caller**.
+
+        On Windows the underlying ``os.get_terminal_size`` call holds the
+        global console lock; if the terminal happens to be busy rendering a
+        frame, that call stalls for seconds. Applications must remain
+        interactive while this happens, so we hand the probe to a daemon
+        thread and return the last known size immediately.
+        """
+        now = time.monotonic()
+        if now - self._size_cache_time >= self._size_cache_ttl:
+            self._request_size_probe()
+        cached = self._size_cache
+        if cached[0] > 0 and cached[1] > 0:
+            return cached
+        return (80, 24)
+
+    def _request_size_probe(self) -> None:
+        with self._size_probe_lock:
+            if self._size_probe_pending:
+                return
+            self._size_probe_pending = True
+        threading.Thread(
+            target=self._probe_terminal_size, name="tui-size-probe", daemon=True
+        ).start()
+
+    def _probe_terminal_size(self) -> None:
+        try:
+            try:
+                columns, lines = os.get_terminal_size(self.stream.fileno())
+                size = max(10, columns), max(3, lines)
+            except Exception:
+                fallback = shutil.get_terminal_size(fallback=(80, 24))
+                size = max(10, fallback.columns), max(3, fallback.lines)
+            if size != self._size_cache:
+                self._size_cache = size
+                self._dirty = True
+        finally:
+            self._size_cache_time = time.monotonic()
+            with self._size_probe_lock:
+                self._size_probe_pending = False
+
 
     def _layout_modal(self, modal: Widget) -> None:
         modal_width = modal.w or modal.min_width or max(20, self.width // 2)
@@ -319,36 +403,90 @@ class App:
         """Relayout and repaint the application immediately.
 
         Use this after changing several pieces of application state at once,
-        such as applying settings or replacing a generator. Rendering remains
-        synchronized with the background renderer through the app lock.
+        such as applying settings or replacing a generator.
 
         ``clear=True`` also clears the physical terminal before repainting;
         this is useful after overlays close or stale cells are visible.
+
+        ``_draw_frame`` acquires the state lock internally only for widget
+        mutation and releases it before any terminal I/O, so a slow flush
+        can never block the event loop.
         """
-        with self._lock:
-            if self.root is None or self.width <= 0 or self.height <= 0:
-                return
-            if clear:
+        if self.root is None or self.width <= 0 or self.height <= 0:
+            return
+        if clear:
+            with self._io_lock:
                 self.renderer.clear_screen()
-            self._draw_frame(force=True)
+        self._draw_frame(force=True)
 
     def _draw_frame(self, *, force: bool = False) -> None:
-        self._resize_if_needed()
-        self.root.layout(0, 0, self.width, self.height)
-        self.buffer.clear()
-        self.root.draw(self.buffer)
-        for modal in self._modals:
-            self._layout_modal(modal)
-            modal.draw(self.buffer)
-        self.renderer.draw(self.buffer, force=force)
+        """Compose and flush one frame.
+
+        Phase 1 (state lock): layout and paint into the in-memory buffer.
+        Phase 2 (**no** state lock): flush encoded bytes to the terminal
+        under the dedicated I/O lock. If a slow terminal stalls the flush,
+        keyboard and mouse dispatch can still mutate state, so the
+        application stays interactive even if the visual update lags.
+        """
+        started = time.monotonic()
+
+        # --- 1) Compose the frame under the state lock -------------------
+        # Defensive: ensure ``_io_lock`` exists even if a subclass bypassed
+        # ``App.__init__`` or an older pickle was loaded.
+        if not hasattr(self, "_io_lock"):
+            self._io_lock = threading.Lock()
+
+        with self._lock:
+            self._resize_if_needed()
+            self.root.layout(0, 0, self.width, self.height)
+            self.buffer.clear()
+            self.root.draw(self.buffer)
+            for modal in self._modals:
+                self._layout_modal(modal)
+                modal.draw(self.buffer)
+            snapshot = self.renderer._snapshot(self.buffer)
+
+        # --- 2) Flush to the terminal WITHOUT the state lock ------------
+        io_started = time.monotonic()
+        with self._io_lock:
+            self.renderer.draw_snapshot(snapshot, force=force)
+        self.io_ms = (time.monotonic() - io_started) * 1000.0
+
+        elapsed = time.monotonic() - started
+        self.frame_ms = elapsed * 1000.0
+        now = time.monotonic()
+        if self._last_frame_time > 0:
+            delta = now - self._last_frame_time
+            if delta > 0:
+                self.fps_actual = 1.0 / delta
+        self._last_frame_time = now
+
+
 
     def _render_loop(self) -> None:
+        """Repaint only after activity; static screens consume no frame budget."""
         interval = 1.0 / self.fps
         while not self._stop_event.is_set():
-            with self._lock:
+            size = self._get_terminal_size()
+            if size != self._last_size:
+                self._last_size = size
+                self._dirty = True
+            if self._dirty or self._has_animated_widgets():
+                # Clear the flag *before* drawing so keyboard events that
+                # arrive during a slow frame are not dropped; they re-dirty
+                # the frame and trigger a paint on the next iteration.
+                # Never hold ``self._lock`` across ``_draw_frame``: the
+                # frame's I/O phase runs outside the lock on purpose so a
+                # slow terminal cannot block keyboard dispatch.
+                self._dirty = False
                 try:
                     self._draw_frame()
                 except Exception as exc:
+                    # Show the error on-screen for the first failure, and
+                    # always mirror the full traceback to stderr — a silent
+                    # render crash that produced a blank alt-screen was far
+                    # harder to diagnose than a scrolling traceback in the
+                    # caller's terminal.
                     try:
                         message = (
                             f"\033[1;1H[RENDER ERROR: "
@@ -358,7 +496,26 @@ class App:
                         self.stream.flush()
                     except Exception:
                         pass
+                    try:
+                        import traceback as _tb
+                        _tb.print_exc(file=sys.stderr)
+                    except Exception:
+                        pass
             self._stop_event.wait(interval)
+
+
+    def _has_animated_widgets(self) -> bool:
+        def scan(widget: Optional[Widget]) -> bool:
+            if widget is None or not widget.visible:
+                return False
+            if getattr(widget, "animated", False):
+                return True
+            if isinstance(widget, Container):
+                return any(scan(child) for child in widget.children)
+            return False
+
+        return scan(self.root) or any(scan(modal) for modal in self._modals)
+
 
     def _resize_if_needed(self) -> None:
         width, height = self._get_terminal_size()
@@ -367,6 +524,7 @@ class App:
         self.width, self.height = width, height
         self.buffer.resize(width, height)
         self.renderer.clear_screen()
+        self._dirty = True
 
     # ------------------------------------------------------------ mouse dispatch
     @staticmethod
@@ -377,7 +535,8 @@ class App:
             if not widget.visible:
                 return None
             if getattr(widget, "completion_active", False):
-                count = min(6, len(widget.completion_items))
+                items = getattr(widget, "completion_items", None) or []
+                count = min(6, len(items))
                 top = max(0, widget.y - count)
                 if widget.x <= x < widget.x + widget.w and top <= y < top + count:
                     return widget
@@ -418,23 +577,57 @@ class App:
         self._focus_idx = self._focus_targets.index(widget)
         widget._focused = True
 
-    def _dispatch_mouse(self, mouse: MouseEvent) -> None:
+    def _dispatch_mouse(self, mouse: MouseEvent) -> bool:
+        """Dispatch a mouse event; return whether any visible state changed."""
+        changed = False
         if self.on_mouse is not None:
-            self.on_mouse(mouse)
+            try:
+                result = self.on_mouse(mouse)
+            except Exception:
+                result = True
+            if result is None:
+                # Backwards compatibility: an on_mouse that returns nothing is
+                # assumed to have modified visible state.
+                changed = True
+            elif result:
+                changed = True
 
+        old_hovered = self._hovered
         target = self._mouse_capture or self._widget_at(mouse.x, mouse.y)
         self._set_hovered(target)
+
+        # Plain hover is not a repaint trigger: no widget paints a hover
+        # state, and terminals emit motion events at 60-120 Hz — flooding
+        # the render loop with sub-millisecond redraws starves keyboard
+        # input and, on slow terminals, backs the write queue up for
+        # seconds. Interactive widgets still receive the move event and
+        # return True if they choose to consume it.
+        if mouse.action == "move":
+            if target is not None:
+                node = target
+                while node is not None:
+                    if node.handle_mouse(mouse):
+                        return True
+                    node = node.parent
+            return changed
+
+        if target is not old_hovered:
+            changed = True
+
         if target is None:
-            return
+            return changed
+
 
         if mouse.action == "press" and mouse.button in ("left", "middle", "right"):
             self._mouse_capture = target
             if target.focusable:
                 self._focus_on(target)
+            changed = True
 
         node: Optional[Widget] = target
         while node is not None:
             if node.handle_mouse(mouse):
+                changed = True
                 break
             if mouse.action == "wheel":
                 node = node.parent
@@ -443,6 +636,8 @@ class App:
 
         if mouse.action == "release":
             self._mouse_capture = None
+
+        return changed
 
     # ------------------------------------------------------------ key dispatch
     def _focused_widget(self) -> Optional[Widget]:

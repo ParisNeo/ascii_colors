@@ -9,22 +9,24 @@ Every widget knows how to:
 """
 
 import time
-from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, Tuple, Sequence, Tuple
+from functools import lru_cache
+from typing import Any, Callable, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from ascii_colors.constants import ANSI
 from ascii_colors.rich.style import RICH_COLOR_MAP
 from ascii_colors.rich.text import wcswidth
 from ascii_colors.rich.layout import wrap_line_preserving_ansi
 from ascii_colors.tui.borders import BORDERS, get_border
-from ascii_colors.tui.screen import ScreenBuffer, _ANSI_TERM
+from ascii_colors.tui.screen import ScreenBuffer, _ANSI_TERM, char_width as _char_width
 
 
 # --------------------------------------------------------------------- helpers
 _MARKUP_CONSOLE = None
 
 
+@lru_cache(maxsize=2048)
 def _markup(text: str) -> str:
-    """Apply rich markup lazily without pulling in heavy imports at module load."""
+    """Apply and cache rich markup; frames repeatedly render the same strings."""
     if "[" not in text:
         return text
     global _MARKUP_CONSOLE
@@ -42,6 +44,24 @@ def _visible_width(text: str) -> int:
     return wcswidth(_ANSI_TERM.sub("", text))
 
 
+# ANSI SGR codes for the modifier keywords that commonly appear in style
+# strings. Hardcoded (rather than read from ``ANSI``) so ``_resolve_style``
+# can never silently return "" for a keyword token when the constants module
+# is missing an attribute.
+_STYLE_KEYWORDS = {
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "italic": "\033[3m",
+    "underline": "\033[4m",
+    "blink": "\033[5m",
+    "reverse": "\033[7m",
+    "hidden": "\033[8m",
+    "strikethrough": "\033[9m",
+}
+
+
+@lru_cache(maxsize=256)
+@lru_cache(maxsize=256)
 def _resolve_style(style: str) -> str:
     """Normalize a style spec to an ANSI SGR sequence.
 
@@ -50,8 +70,13 @@ def _resolve_style(style: str) -> str:
       * ANSI escapes (kept verbatim)
       * rich-markup fragments like ``"[bold cyan]"`` (converted via ``_markup``)
       * plain color names like ``"cyan"`` (looked up in ``RICH_COLOR_MAP``)
+      * **space-separated combinations** such as ``"bold bright_yellow"``,
+        which are resolved token-by-token and concatenated. This is the
+        natural way widget constructors express combined styles, and
+        without this branch the banner glyphs silently rendered in the
+        terminal's default color.
 
-    Unknown values resolve to ``""`` so the renderer can never emit them as
+    Unknown tokens resolve to ``""`` so the renderer can never emit them as
     literal text on screen.
     """
     if not style:
@@ -60,9 +85,11 @@ def _resolve_style(style: str) -> str:
         return style
     if "[" in style:
         return _markup(style)
+    if " " in style:
+        # Space-separated multi-token spec — resolve each and join.
+        parts = [_resolve_style(token) for token in style.split()]
+        return "".join(p for p in parts if p)
     return RICH_COLOR_MAP.get(style, "")
-
-
 _FOCUS_BG = RICH_COLOR_MAP.get("bg_bright_black", "\033[100m")
 _FOCUS_FG = RICH_COLOR_MAP.get("bright_yellow", "\033[93m")
 _DIM = ANSI.style_dim
@@ -91,12 +118,14 @@ def _draw_scrollbar(
     scroll_range = max(0, h - thumb)
     pos = int((scroll_range * max(0, offset)) / max_offset)
     pos = max(0, min(h - thumb, pos))
+    # ASCII scrollbar glyphs keep conhost from spending 30 ms per cell; the
+    # vertical-bar and full-block Unicode variants dominate every frame.
     bar_style = thumb_style or _DIM
     for i in range(h):
         if pos <= i < pos + thumb:
-            buffer.set_cell(x, y + i, "█", bar_style)
+            buffer.set_cell(x, y + i, "#", bar_style)
         else:
-            buffer.set_cell(x, y + i, "│", _DIM)
+            buffer.set_cell(x, y + i, "|", _DIM)
 
 
 # ----------------------------------------------------------------------- Widget
@@ -119,6 +148,7 @@ class Widget:
         self.min_width = 0
         self.flex = 1
         self._app = None
+        self.animated = False
 
     def _attach_app(self, app) -> None:
         self._app = app
@@ -445,6 +475,9 @@ class AsciiArt(Widget):
             y += max(0, (self.h - len(visible)) // 2)
 
         base_style = _resolve_style(self.style) or self.style
+        has_per_char_styles = bool(self.char_styles)
+        line_right = self.x + self.w
+
         for row, line in enumerate(visible):
             line_width = wcswidth(line)
             if line_width <= self.w and self.align == "center":
@@ -453,18 +486,64 @@ class AsciiArt(Widget):
                 x = self.x + self.w - line_width
             else:
                 x = self.x
+
+            if not has_per_char_styles:
+                if self.transparent:
+                    # Emit each maximal non-space run in one bulk write so
+                    # a 60×15 glyph banner costs ~15 buffer ops, not 900.
+                    run_start = x
+                    run_chars: List[str] = []
+                    cursor = x
+                    for char in line:
+                        if cursor >= line_right:
+                            break
+                        if char == " ":
+                            if run_chars:
+                                buffer.put(run_start, y + row, "".join(run_chars), base_style)
+                                run_chars = []
+                            cursor += 1
+                            run_start = cursor
+                        else:
+                            run_chars.append(char)
+                            cursor += 1
+                    if run_chars:
+                        buffer.put(run_start, y + row, "".join(run_chars), base_style)
+                else:
+                    visible_line = line[: max(0, line_right - x)]
+                    buffer.put(x, y + row, visible_line, base_style)
+                continue
+
             cursor = x
+            run_start = cursor
+            run_style = ""
+            run_chars = []
+
+            def flush(run_start=run_start, run_chars=run_chars, run_style=run_style, row=row):
+                if run_chars:
+                    buffer.put(run_start, y + row, "".join(run_chars), run_style)
+
             for char in line:
-                if cursor >= self.x + self.w:
+                if cursor >= line_right:
                     break
                 if self.transparent and char == " ":
+                    if run_chars:
+                        buffer.put(run_start, y + row, "".join(run_chars), run_style)
+                        run_chars = []
                     cursor += 1
+                    run_start = cursor
                     continue
                 style = _resolve_style(self.char_styles.get(char, "")) or base_style
-                cursor += buffer.draw_text(
-                    cursor, y + row, char, style,
-                    max_width=max(0, self.x + self.w - cursor),
-                )
+                if run_chars and style != run_style:
+                    buffer.put(run_start, y + row, "".join(run_chars), run_style)
+                    run_chars = []
+                    run_start = cursor
+                if not run_chars:
+                    run_style = style
+                run_chars.append(char)
+                cursor += 1
+            if run_chars:
+                buffer.put(run_start, y + row, "".join(run_chars), run_style)
+
 
 
 class Divider(Widget):
@@ -583,10 +662,11 @@ class ListBox(Widget):
     ):
         super().__init__(style)
         self.items: List[str] = list(items)
+        self.style = _resolve_style(style)
         self.selected = 0
         self.scroll = 0
         self.on_select = on_select
-        self.selected_style = selected_style or (ANSI.style_bold + _FOCUS_FG)
+        self.selected_style = _resolve_style(selected_style) or (ANSI.style_bold + _FOCUS_FG)
         self.focusable = True
         self.min_height = 3
         self.min_width = 10
@@ -625,7 +705,9 @@ class ListBox(Widget):
                 row_style = self.selected_style
             else:
                 row_style = self.style
-            prefix = "▸ " if is_sel else "  "
+            # Plain ASCII prefixes: Unicode arrow + triangle glyphs render at
+            # ~1 glyph per 30 ms on Windows conhost and dominate every redraw.
+            prefix = "> " if is_sel else "  "
             buffer.put(self.x, y, prefix, row_style)
             line = _markup(item)
             used = 2 + buffer.draw_text(
@@ -1138,140 +1220,6 @@ class MultiLineInput(Widget):
 
 
 class ChatView(Widget):
-
-    def _handle_completion_key(self, key: str) -> bool:
-        if not self.completion_active:
-            return False
-        if key == "UP":
-            self.completion_selected = max(0, self.completion_selected - 1)
-            return True
-        if key == "DOWN":
-            self.completion_selected = min(
-                len(self.completion_items) - 1, self.completion_selected + 1
-            )
-            return True
-        if key in ("TAB", "RIGHT"):
-            return self._accept_completion()
-        if key == "ENTER":
-            self._accept_completion()
-            self._on_submit()
-            return True
-        if key == "ESCAPE":
-            self.completion_items = []
-            return True
-        return False
-
-    def handle_key(self, key: str) -> bool:
-        if self._handle_completion_key(key):
-            return True
-        if key in ("ENTER",):
-            self._on_submit()
-            return True
-        if key in ("CTRL_J", "ALT_ENTER"):
-            self._replace_text(self.cursor, self.cursor, "\n")
-            return True
-        if key == "BACKSPACE":
-            if self.cursor > 0:
-                self._replace_text(self.cursor - 1, self.cursor, "")
-            return True
-        if key == "DELETE":
-            if self.cursor < len(self.value):
-                self._replace_text(self.cursor, self.cursor + 1, "")
-            return True
-        if key == "LEFT":
-            self.cursor = max(0, self.cursor - 1)
-            self._refresh_completions()
-            return True
-        if key == "RIGHT":
-            self.cursor = min(len(self.value), self.cursor + 1)
-            self._refresh_completions()
-            return True
-        if key == "HOME" or key == "CTRL_A":
-            self.cursor = self._line_start()
-            self._refresh_completions()
-            return True
-        if key == "END" or key == "CTRL_E":
-            self.cursor = self._line_end()
-            self._refresh_completions()
-            return True
-        if key == "CTRL_U":
-            self._replace_text(0, len(self.value), "")
-            return True
-        if key == "CTRL_W":
-            start = self.cursor
-            while start > 0 and self.value[start - 1].isspace():
-                start -= 1
-            while start > 0 and not self.value[start - 1].isspace():
-                start -= 1
-            self._replace_text(start, self.cursor, "")
-            return True
-        if key == "UP":
-            if not self.value and self.history:
-                if self._history_idx == -1:
-                    self._history_stash = self.value
-                    self._history_idx = len(self.history) - 1
-                elif self._history_idx > 0:
-                    self._history_idx -= 1
-                self.value = self.history[self._history_idx]
-                self.cursor = len(self.value)
-                return True
-            lines = self._layout_lines()
-            row, col = self._cursor_row_col(lines)
-            if row > 0:
-                _text, start, end = lines[row - 1]
-                self.cursor = start + min(col, end - start)
-            return True
-        if key == "DOWN":
-            if self._history_idx != -1:
-                if self._history_idx < len(self.history) - 1:
-                    self._history_idx += 1
-                    self.value = self.history[self._history_idx]
-                else:
-                    self._history_idx = -1
-                    self.value = self._history_stash
-                self.cursor = len(self.value)
-                return True
-            lines = self._layout_lines()
-            row, col = self._cursor_row_col(lines)
-            if row < len(lines) - 1:
-                _text, start, end = lines[row + 1]
-                self.cursor = start + min(col, end - start)
-            return True
-        if len(key) == 1 and key.isprintable() and key not in ("\t",):
-            self._replace_text(self.cursor, self.cursor, key)
-            return True
-        return False
-
-    def handle_mouse(self, event) -> bool:
-        if self.completion_active:
-            rows = min(6, len(self.completion_items))
-            top = self.completion_selected // rows
-            popup_y = max(0, self.y - rows)
-            if event.action == "press" and event.button == "left":
-                if popup_y <= event.y < popup_y + rows and self.x <= event.x < self.x + self.w:
-                    index = top * rows + event.y - popup_y
-                    if index < len(self.completion_items):
-                        return self._accept_completion(index)
-            if event.action == "wheel":
-                return self._handle_completion_key(
-                    "UP" if event.button == "wheel_up" else "DOWN"
-                )
-        if event.action != "press" or event.button != "left":
-            return False
-        if not self.contains(event.x, event.y):
-            return False
-        lines = self._layout_lines()
-        row_idx = self._scroll + (event.y - self.y)
-        if 0 <= row_idx < len(lines):
-            text, start, _end = lines[row_idx]
-            col = max(0, min(len(text), event.x - self.x))
-            self.cursor = start + col
-            self._refresh_completions()
-            return True
-        return False
-
-
-class ChatView(Widget):
     """A scrollable, streaming-friendly chat transcript.
 
     Renders a list of ``{"role", "content"}`` messages, each prefixed by a
@@ -1676,6 +1624,7 @@ class Spinner(Widget):
         spinner_style: str = "",
     ):
         super().__init__(style)
+        self.animated = True
         self.label = label
         self.frames = frames or self.FRAMES_DOTS
         self.interval = max(0.01, interval)
@@ -2240,6 +2189,7 @@ class BigText(Widget):
         self.shadow_style = shadow_style or RICH_COLOR_MAP.get("bright_black", "\033[90m")
         self.gap = max(0, gap)
         self.scale = max(1, scale)
+        self._glyph_grid = None
         if not self.style:
             self.style = ANSI.style_bold + RICH_COLOR_MAP.get("bright_yellow", "\033[93m")
         self.min_height = 5 * self.scale + (self.scale if shadow else 0)
@@ -2283,7 +2233,9 @@ class BigText(Widget):
     def draw(self, buffer: ScreenBuffer) -> None:
             if self.w <= 0 or self.h <= 0:
                 return
-            grid = self._layout_glyphs()
+            if self._glyph_grid is None:
+                self._glyph_grid = self._layout_glyphs()
+            grid = self._glyph_grid
             if not grid or not grid[0]:
                 return
             grid_w = len(grid[0])
