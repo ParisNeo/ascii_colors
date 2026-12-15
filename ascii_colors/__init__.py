@@ -1,7 +1,49 @@
 # -*- coding: utf-8 -*-
 """
 ascii_colors: A Python library for rich terminal output with advanced logging features.
-Now with questionary-compatible interactive prompts and rich library compatibility!
+
+This module is the public entry point of the ``ascii_colors`` package. It re-exports a
+curated, stable API from the internal submodules so users can rely on a single import
+surface::
+
+    from ascii_colors import ASCIIColors, trace_exception, rich, questionary
+
+The exported surface is organized into the following functional groups:
+
+Quick / Direct API
+    - ``ASCIIColors``: Static-style helper class for colored terminal output
+      (``print``, ``print_warning``, ``print_error``, ``success``, ``info``, ``table``,
+      cursor control, etc.). Supports 24-bit truecolor and a rich set of style flags.
+    - ``strip_ansi``: Remove ANSI escape sequences from a string.
+
+Logging System
+    - ``LogLevel``: Enum of standard log levels.
+    - ``getLogger`` / ``basicConfig`` / ``shutdown``: ``logging``-module-compatible helpers.
+    - ``Formatter`` / ``JSONFormatter``: Text and structured JSON formatters.
+    - ``Handler`` / ``ConsoleHandler`` / ``StreamHandler`` / ``FileHandler`` /
+      ``RotatingFileHandler`` / ``FolderRouterHandler``: Composable output handlers.
+    - ``trace_exception`` / ``get_trace_exception``: Render (and optionally log) a
+      formatted, colorized traceback for an exception.
+    - ``set_context`` / ``clear_context`` / ``context`` / ``get_thread_context``:
+      Thread-local structured-logging context propagation.
+
+Progress & Menus
+    - ``ProgressBar``: In-place progress bar rendering.
+    - ``Menu`` / ``MenuItem``: Simple interactive terminal menus.
+
+Questionary Compatibility (``questionary``)
+    - ``questionary``: A module-like proxy exposing ``Text``, ``Password``, ``Confirm``,
+      ``Select``, ``Checkbox``, ``Autocomplete``, ``Form``, ``Validator`` and their
+      lower-case function aliases, mirroring the ``questionary`` library API.
+
+Rich Compatibility (``rich``)
+    - ``rich``: A module-like proxy exposing the ``ascii_colors.rich`` re-implementations
+      of ``rich`` primitives (``Text``, ``Panel``, ``Table``, ``Tree``, ``Syntax``,
+      ``Markdown``, ``Live``, ``Status``, ``Prompt``, ...).
+    - ``rich_print`` / ``rich_log`` / ``rich_rule`` / ``rich_prompt``: Convenience
+      functions for the most common rich operations.
+
+See ``README.md`` for a guided tour and complete usage examples.
 """
 
 from ascii_colors.constants import (
@@ -66,7 +108,17 @@ from ascii_colors.rich.text import Text
 
 # Create questionary module alias for drop-in replacement
 class _QuestionaryModule:
-    """Module-like object for drop-in questionary compatibility."""
+    """Module-like proxy emulating the public ``questionary`` module API.
+
+    This lets users who depend on ``questionary`` switch to ``ascii_colors`` with a
+    drop-in import::
+
+        from ascii_colors import questionary
+        answer = questionary.select("Pick one", choices=["a", "b"]).ask()
+
+    The real classes/functions are imported lazily inside ``__init__`` to avoid
+    circular-import problems at package load time.
+    """
     def __init__(self):
         # Import here to avoid circular imports
         from ascii_colors.questionary import PromptText, Password, Confirm, Select, Checkbox, Autocomplete, Form, Validator, ValidationError, text, password, confirm, select, checkbox, autocomplete, form, ask
@@ -100,7 +152,19 @@ questionary = _QuestionaryModule()
 
 
 def trace_exception(ex: BaseException, enhanced: bool = False, max_width: int = None) -> None:
-    """Logs the traceback of a given exception."""
+    """Log a formatted, colorized traceback for an exception via the internal logger.
+
+    The traceback is rendered through :func:`get_trace_exception` and then emitted at
+    ``ERROR`` level, so it flows through whatever handlers are configured (console,
+    file, JSON, ...). This is the ergonomic one-liner to call from an ``except`` block.
+
+    Args:
+        ex: The exception instance to render.
+        enhanced: When ``True``, request the richer ``get_trace_exception`` rendering
+            (extra frames/context). Defaults to ``False``.
+        max_width: Optional maximum line width for wrapping the rendered traceback.
+            ``None`` lets the formatter decide.
+    """
     formatted = get_trace_exception(ex, enhanced=enhanced, max_width=max_width)
     ASCIIColors._log(LogLevel.ERROR, formatted, (), exc_info=None, logger_name='trace_exception')
 

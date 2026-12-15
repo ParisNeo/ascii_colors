@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - docs: overhaul documentation suite (index, api, tui, guides) and add TUI + TUI charts + Pen editor documentation
 - docs: publish Sphinx site to https://parisneo.github.io/ascii_colors/ via GitHub Pages workflow
 
+## [2026-12-15 04:06]
+
+- Fixing incomplete header comment in `__init__.py` and updating documentation reference.
+
 ## [2026-12-14 10:01]
 
 - `Update TUI core and widget components, adjust demo script, and increment version in pyproject.toml to v0.13.11.`
